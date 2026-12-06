@@ -933,8 +933,8 @@ body.light-mode .number-research-link{border-color:rgba(13,107,42,.42);backgroun
    ============================================================ */
 
 // ===== Config / constants =====
-const APP_BUILD = '2026.09.21.5';
-const RELEASE_ID = '20260921-google-calendar-sync-r5';
+const APP_BUILD = '2026.09.21.6';
+const RELEASE_ID = '20261206-callback-queue-fix';
 const ROLLBACK_BASE_COMMIT = '1d0df30528684ff7acb277dbc7258e4a626766f1';
 const EXPORT_SCHEMA_VERSION = 'AresFit-22-column-v1';
 const CIRCLELOOP_ANDROID_PACKAGE = 'com.circleloop';
@@ -1329,7 +1329,7 @@ function noteIdentity(note){
   return [note.legacy?'legacy':'event',note.dmy||'',note.hm||'',note.outcome||'',note.speakerRole||'',String(note.text||'').trim()].join('|').toLowerCase();
 }
 function countLeadAttempts(notes){return (notes||[]).filter(n=>!n.legacy&&ATTEMPT_OUTCOMES.has(n.outcome)).length}
-function mergeImportedLeadHistory(nextLead,previousLead){
+function mergeImportedLeadHistory(nextLead,previousLead,hasFollowUpColumn=true){
   if(!previousLead){nextLead.attempts=countLeadAttempts(nextLead.notes);return nextLead}
   const merged=(nextLead.notes||[]).map(n=>({...n}));
   const seen=new Set(merged.map(noteIdentity));
@@ -1344,10 +1344,22 @@ function mergeImportedLeadHistory(nextLead,previousLead){
   });
   if(previousLead.pending&&previousLead.pending.outcome)nextLead.pending={...previousLead.pending};
   if(previousLead.pendingEmail)nextLead.pendingEmail={...previousLead.pendingEmail};
-  if(!nextLead.cbDate&&previousLead.cbDate){
-    nextLead.cbDate=previousLead.cbDate;
-    nextLead.cbEndTime=previousLead.cbEndTime||'';
-    nextLead.cbSetAt=previousLead.cbSetAt||0;
+  // A mapped CSV date (including an empty cell or a date without a time) is authoritative.
+  // If the import had no schedule column, keep a pending schedule from the local session.
+  if(!hasFollowUpColumn&&!callbackQueueTiming(nextLead)){
+    const previousTiming=callbackQueueTiming(previousLead);
+    if(previousTiming&&!callbackAttempted(previousLead,previousTiming)){
+      nextLead.followUp=previousLead.followUp||'';
+      nextLead.cbDate=previousLead.cbDate||'';
+      nextLead.cbEndTime=previousLead.cbEndTime||'';
+      nextLead.cbSetAt=previousLead.cbSetAt||0;
+    }
+  }
+  if(previousLead.cbClearedKey)nextLead.cbClearedKey=previousLead.cbClearedKey;
+  const importedKey=callbackScheduleKey(nextLead);
+  if(importedKey&&importedKey===nextLead.cbClearedKey)clearCallbackSchedule(nextLead);
+  else if(importedKey&&importedKey===callbackScheduleKey(previousLead)&&previousLead.cbRebookedAt){
+    nextLead.cbRebookedAt=previousLead.cbRebookedAt;
   }
   return nextLead;
 }
@@ -1557,27 +1569,72 @@ function normStatus(s){
 // Start-of-today and end-of-today timestamps
 function startOfToday(){const d=new Date();d.setHours(0,0,0,0);return d.getTime()}
 function endOfToday(){const d=new Date();d.setHours(23,59,59,999);return d.getTime()}
-// Overdue check - based on either cbDate (precise) or followUp (date-only or date+time)
-function isOverdueRow(l){
-  if(!l)return false;
-  if((l.status||'').trim()==='DO NOT CALL')return false;
-  if(!isActiveCallbackRow(l))return false;
-  const cbState=classifyCallbackState(l).state;
-  if(['waiting reply','parked/no current need','contact verification needed','stale callback/remove'].includes(cbState))return false;
-  if(l.cbDate){const d=new Date(l.cbDate).getTime();if(!isNaN(d)&&d<Date.now()-DUE_WINDOW_MS)return true}
-  const fu=parseFollowUp(l.followUp);
-  if(fu&&fu.ts<startOfToday())return true;
-  return false;
+// Queue timing only. Calendar sync uses its own existing timing and is unchanged.
+const CALLBACK_HANDLED_OUTCOMES = new Set([
+  'HOT','Contacted','VM','NA','Dead Air','Emailed','EMAIL SENT','Awaiting Callback','Not Int.','Provider Reject'
+]);
+function callbackQueueTiming(l){
+  if(!l)return null;
+  const precise=parseFollowUp(l.cbDate);
+  const timing=precise||parseFollowUp(l.followUp);
+  if(!timing)return null;
+  const start=new Date(timing.ts);
+  const range=String((precise&&l.cbEndTime)||timing.rangeEnd||'').trim().match(/^(\d{1,2}):(\d{2})$/);
+  let endTs=0;
+  if(timing.hasTime&&range&&+range[1]<24&&+range[2]<60){
+    const end=new Date(timing.ts);
+    end.setHours(+range[1],+range[2],0,0);
+    if(end>start)endTs=end.getTime();
+  }
+  return {...timing,endTs};
 }
+function callbackScheduleKey(l){
+  const timing=callbackQueueTiming(l);
+  return timing?[timing.ts,timing.hasTime?1:0,timing.endTs].join(':'):'';
+}
+function clearCallbackSchedule(l){
+  const key=callbackScheduleKey(l);
+  if(key)l.cbClearedKey=key;
+  l.cbDate='';l.cbEndTime='';l.cbSetAt=0;l.followUp='';
+  delete l.cbRebookedAt;
+  delete l.callbackSourceNoteId;
+}
+function markCallbackRebooked(l){
+  l.cbRebookedAt=Date.now();
+  if(l.cbClearedKey===callbackScheduleKey(l))delete l.cbClearedKey;
+}
+function callbackAttempted(l,timing,now=Date.now()){
+  if(!timing||timing.ts>now)return false;
+  // CSV note timestamps round to a minute. Preserve explicit newer bookings across reimport.
+  const cutoff=Math.max(timing.ts,Math.floor((Number(l.cbRebookedAt)||0)/60000)*60000);
+  let latest=null;
+  for(const n of l.notes||[]){
+    if(n.legacy||!n.ts||n.ts<cutoff||n.ts>now)continue;
+    if(n.outcome!=='Callback'&&!CALLBACK_HANDLED_OUTCOMES.has(n.outcome))continue;
+    if(!latest||n.ts>=latest.ts)latest=n;
+  }
+  return !!latest&&latest.outcome!=='Callback';
+}
+function callbackQueueStatus(l,now=Date.now()){
+  if(!isActiveCallbackRow(l))return null;
+  const state=classifyCallbackState(l,now).state;
+  if(['attempted callback','waiting reply','parked/no current need','contact verification needed','stale callback/remove'].includes(state))return null;
+  const timing=callbackQueueTiming(l);
+  if(!timing||callbackAttempted(l,timing,now))return null;
+  if(timing.hasTime){
+    if(now>(timing.endTs||timing.ts+DUE_WINDOW_MS))return 'overdue';
+    return now>=timing.ts-DUE_WINDOW_MS?'due':null;
+  }
+  const day=localDateKey(timing.ts), today=localDateKey(now);
+  return day<today?'overdue':day===today?'due':null;
+}
+function isOverdueRow(l){return callbackQueueStatus(l)==='overdue'}
 function isDueTodayRow(l){
-  if(!l)return false;
-  if((l.status||'').trim()==='DO NOT CALL')return false;
   if(!isActiveCallbackRow(l))return false;
-  const cbState=classifyCallbackState(l).state;
-  if(['waiting reply','parked/no current need','contact verification needed','stale callback/remove'].includes(cbState))return false;
-  const fu=parseFollowUp(l.followUp);
-  if(fu){const s=startOfToday(),e=endOfToday();if(fu.ts>=s&&fu.ts<=e)return true}
-  return false;
+  const state=classifyCallbackState(l).state;
+  if(['attempted callback','waiting reply','parked/no current need','contact verification needed','stale callback/remove'].includes(state))return false;
+  const timing=callbackQueueTiming(l);
+  return !!timing&&!callbackAttempted(l,timing)&&localDateKey(timing.ts)===todayKey();
 }
 function callbackEvidenceText(l){
   if(!l)return '';
@@ -1605,7 +1662,7 @@ function callbackOverrideForLead(l){
   const fallbackId=CALLBACK_NAME_OVERRIDES[normaliseBusinessName(l.business)];
   return fallbackId?CALLBACK_LEAD_OVERRIDES[fallbackId]||null:null;
 }
-function classifyCallbackState(l){
+function classifyCallbackState(l,now=Date.now()){
   if(!l)return{state:'',detail:''};
   const override=callbackOverrideForLead(l);
   if(override)return override;
@@ -1618,11 +1675,10 @@ function classifyCallbackState(l){
   if(/stale|old missed|remove from active|do not chase/.test(text))return{state:'stale callback/remove',detail:'Stale callback'};
   if(st==='Awaiting Callback')return{state:'waiting reply',detail:'Awaiting callback'};
   if(!isActiveCallbackRow(l))return{state:'',detail:''};
-  const fu=parseFollowUp(l.followUp);
-  const cbTs=l.cbDate?new Date(l.cbDate).getTime():0;
-  const targetTs=(!Number.isNaN(cbTs)&&cbTs)?cbTs:(fu?fu.ts:0);
-  if(targetTs&&targetTs>Date.now()+DUE_WINDOW_MS)return{state:'future callback',detail:'Future dated callback'};
-  if(st==='Callback')return{state:'call-now',detail:'Active callback'};
+  const timing=callbackQueueTiming(l);
+  if(callbackAttempted(l,timing,now))return{state:'attempted callback',detail:'A later outcome was logged for this callback'};
+  if(timing&&timing.ts>now+DUE_WINDOW_MS)return{state:'future callback',detail:'Future dated callback'};
+  if(st==='Callback'&&timing)return{state:'call-now',detail:'Active callback'};
   return{state:'',detail:''};
 }
 function isActiveCallNowCallback(l){return classifyCallbackState(l).state==='call-now'}
@@ -1632,6 +1688,7 @@ function callbackStateLabel(l){
   const label={
     'call-now':'CALL NOW',
     'future callback':'FUTURE',
+    'attempted callback':'ATTEMPTED',
     'waiting reply':'WAITING',
     'parked/no current need':'PARKED',
     'contact verification needed':'VERIFY',
@@ -2746,7 +2803,7 @@ function confirmImport(){
       const rawNotes=o.notes||'';
       o.notes=parseImportedNotes(rawNotes);
     }
-    mergeImportedLeadHistory(o,previousLeadForImport(o,r));
+    mergeImportedLeadHistory(o,previousLeadForImport(o,r),!!mapping.followUp);
     leads.push(o);
   });
   previousImportSnapshot=null;
@@ -3295,8 +3352,11 @@ function updateCb(v){
   if(!l)return;
   const next=v||'';
   if(next===l.cbDate)return;
-  l.cbDate=next;
-  l.cbSetAt=Date.now();
+  if(next){
+    l.cbDate=next;
+    l.cbSetAt=Date.now();
+    markCallbackRebooked(l);
+  }else clearCallbackSchedule(l);
   save();
   renderCard();
   renderLeadList();
@@ -3308,6 +3368,7 @@ function updateCbEnd(v){
   const next=v||'';
   if(next===l.cbEndTime)return;
   l.cbEndTime=next;
+  if(l.cbDate)markCallbackRebooked(l);
   save();
 }
 function openCbEdit(){
@@ -3321,9 +3382,15 @@ function openCbEdit(){
 function closeCbEdit(){document.getElementById('cb-edit-modal').style.display='none'}
 function saveCbEdit(){
   const l=filtered[idx];if(!l){closeCbEdit();return}
-  l.cbDate=document.getElementById('cbe-date').value||'';
-  l.cbEndTime=document.getElementById('cbe-end').value||'';
-  l.cbSetAt=Date.now();
+  const nextDate=document.getElementById('cbe-date').value||'';
+  const nextEnd=document.getElementById('cbe-end').value||'';
+  if(!nextDate)clearCallbackSchedule(l);
+  else if(l.cbDate!==nextDate||(l.cbEndTime||'')!==nextEnd){
+    l.cbDate=nextDate;
+    l.cbEndTime=nextEnd;
+    l.cbSetAt=Date.now();
+    markCallbackRebooked(l);
+  }
   save();closeCbEdit();renderCard();renderLeadList();renderDueQueueBanner();
   if(l.cbDate)queueGoogleCalendarLeadSync(l);else queueGoogleCalendarDelete(l);
   showToast(l.cbDate?'Callback updated':'Callback cleared');
@@ -3332,7 +3399,7 @@ function clearCbEdit(){
   const l=filtered[idx];if(!l){closeCbEdit();return}
   if(!confirm('Clear the scheduled callback? (Also clears Follow-up Date. Notes history untouched.)'))return;
   queueGoogleCalendarDelete(l);
-  l.cbDate='';l.cbEndTime='';l.cbSetAt=0;l.followUp='';
+  clearCallbackSchedule(l);
   save();closeCbEdit();renderCard();renderLeadList();renderDueQueueBanner();
   showToast('Callback cleared');
 }
@@ -3342,7 +3409,7 @@ function clearCbFromBanner(id){
   const l=leads.find(x=>x.id===id);if(!l)return;
   if(!confirm('Clear this callback permanently? (Also clears Follow-up Date. Notes history untouched.)'))return;
   queueGoogleCalendarDelete(l);
-  l.cbDate='';l.cbEndTime='';l.cbSetAt=0;l.followUp='';
+  clearCallbackSchedule(l);
   save();renderCard();renderLeadList();renderDueQueueBanner();
   showToast('Callback cleared');
 }
@@ -3392,39 +3459,12 @@ function updateSwapChip(text){
 function getDuePool(){
   if(!prefs.autoQueue)return{due:[],overdue:[]};
   const now=Date.now();const pool={due:[],overdue:[]};
-  const sot=startOfToday(),eot=endOfToday();
   leads.forEach(l=>{
-    if((l.status||'').trim()==='DO NOT CALL')return;
-    if(!isActiveCallbackRow(l))return;
-    const cbState=classifyCallbackState(l).state;
-    if(['waiting reply','parked/no current need','contact verification needed','stale callback/remove'].includes(cbState))return;
-    if(isDismissedToday(l.id))return;
-    if(prefs.dismissedOverdue.includes(l.id))return;
-    // Prefer precise cbDate if set (in-app scheduled), else parse followUp from sheet
-    let ts=0, hasTime=false;
-    if(l.cbDate){const d=new Date(l.cbDate).getTime();if(!isNaN(d)){ts=d;hasTime=true}}
-    if(!ts){
-      const fu=parseFollowUp(l.followUp);
-      if(fu){ts=fu.ts;hasTime=fu.hasTime}
-    }
-    if(!ts)return;
-    if(hasTime){
-      const diff=now-ts;
-      if(diff>DUE_WINDOW_MS)pool.overdue.push(l);
-      else if(diff>=-DUE_WINDOW_MS)pool.due.push(l);
-    } else {
-      // Date-only: all-day due if today, overdue if past
-      const fuDate=new Date(ts);fuDate.setHours(0,0,0,0);
-      const fuDay=fuDate.getTime();
-      if(fuDay<sot)pool.overdue.push(l);
-      else if(fuDay<=eot)pool.due.push(l);
-    }
+    if(isDismissedToday(l.id)||prefs.dismissedOverdue.includes(l.id))return;
+    const state=callbackQueueStatus(l,now);
+    if(state)pool[state].push(l);
   });
-  // Sort: oldest timestamp first (most overdue / earliest due)
-  const byTsAsc=(a,b)=>{
-    const getTs=(l)=>{if(l.cbDate){const d=new Date(l.cbDate).getTime();if(!isNaN(d))return d}const fu=parseFollowUp(l.followUp);return fu?fu.ts:0};
-    return getTs(a)-getTs(b);
-  };
+  const byTsAsc=(a,b)=>(callbackQueueTiming(a)?.ts||0)-(callbackQueueTiming(b)?.ts||0);
   pool.due.sort(byTsAsc);pool.overdue.sort(byTsAsc);
   return pool;
 }
@@ -4104,7 +4144,10 @@ function commitPending(){
   p._eventRow=eventRow;
   if(!logCallEvent(l,noteEntry,p))return false;
   l.notes.push(noteEntry);
-  if(p.outcome==='Callback')l.callbackSourceNoteId=noteEntry.id;
+  if(p.outcome==='Callback'){
+    l.callbackSourceNoteId=noteEntry.id;
+    markCallbackRebooked(l);
+  }
   if(ATTEMPT_OUTCOMES.has(p.outcome))l.attempts=(l.attempts||0)+1;
   // Auto-sync Status/Stage on certain outcomes - each outcome can upgrade multiple fields, each with its own safe-overwrite list
   const rules=OUTCOME_AUTO_SET[p.outcome]||[];
@@ -4242,16 +4285,17 @@ function saveNoteEdit(){
         l.cbEndTime=endT;
         l.cbSetAt=Date.now();
         l.callbackSourceNoteId=n.id;
+        markCallbackRebooked(l);
         // Also auto-set row status=Callback if safe
         if(STATUS_SAFE_OVERWRITE.includes((l.status||'').trim())||['Hot Lead','Awaiting Pass-Through'].includes((l.status||'').trim()))l.status='Callback';
       }
     } else if(String(l.callbackSourceNoteId||'')===String(n.id)){
-      l.cbDate='';l.cbEndTime='';l.cbSetAt=0;delete l.callbackSourceNoteId;
+      clearCallbackSchedule(l);
     }
   } else {
     delete n.direction;delete n.cbEndTime;
     if(wasCallback&&String(l.callbackSourceNoteId||'')===String(n.id)){
-      l.cbDate='';l.cbEndTime='';l.cbSetAt=0;delete l.callbackSourceNoteId;
+      clearCallbackSchedule(l);
     }
   }
   // Recalculate attempts
@@ -4269,7 +4313,7 @@ function deleteNoteEdit(){
   if(!appendEventRow(buildEventRow(l,{channel:'app issue',outcome:'HOLD',next_action:'note deletion recorded',proof_source:'in-app note delete audit',blocked_value:'call-sheet note deletion',blocker_type:'app/CircleLoop',notes:`Deleted note ${JSON.stringify({outcome:removed.outcome||'',dmy:removed.dmy||'',hm:removed.hm||'',text:removed.text||'',speakerRole:removed.speakerRole||''})}`})))return;
   l.notes=l.notes.filter(x=>String(x.id)!==noteEditContext.noteId);
   if(String(l.callbackSourceNoteId||'')===String(removed.id)){
-    l.cbDate='';l.cbEndTime='';l.cbSetAt=0;delete l.callbackSourceNoteId;
+    clearCallbackSchedule(l);
   }
   l.attempts=countLeadAttempts(l.notes);
   save();closeNoteEdit();renderCard();renderLeadList();renderStats();renderDueQueueBanner();
